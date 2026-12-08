@@ -2,11 +2,17 @@
 # Dataset loading, perceptual deduplication, stratified 70/15/15 splitting, and transforms.
 
 import hashlib
+import os
 from pathlib import Path
+
+import imagehash
 import numpy as np
 import pandas as pd
 from PIL import Image
-import imagehash
+from sklearn.model_selection import StratifiedGroupKFold
+import torch
+from torch.utils.data import DataLoader, Dataset
+from torchvision import transforms
 from tqdm import tqdm
 
 
@@ -123,4 +129,177 @@ def deduplicate_images(df: pd.DataFrame, hash_threshold: int = 5) -> pd.DataFram
         f"({n - num_clusters} duplicate/near-duplicate links found)."
     )
     return df
+
+
+def create_splits(
+    df: pd.DataFrame,
+    out_dir: str,
+    seed: int = 42,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """
+    Create a stratified 70% train / 15% val / 15% test split grouped by `cluster_id`
+    so exact and perceptual duplicates never leak across partitions.
+    """
+    os.makedirs(out_dir, exist_ok=True)
+
+    # 1. Split 70% train vs 30% temp (val + test) using 10-fold StratifiedGroupKFold (7 folds = 70%)
+    sgkf_outer = StratifiedGroupKFold(n_splits=10, shuffle=True, random_state=seed)
+    train_idx_parts, temp_idx_parts = [], []
+
+    for fold, (_, fold_idx) in enumerate(
+        sgkf_outer.split(df, y=df["label_id"], groups=df["cluster_id"])
+    ):
+        if fold < 7:
+            train_idx_parts.append(fold_idx)
+        else:
+            temp_idx_parts.append(fold_idx)
+
+    train_df = df.iloc[np.concatenate(train_idx_parts)].reset_index(drop=True)
+    temp_df = df.iloc[np.concatenate(temp_idx_parts)].reset_index(drop=True)
+
+    # 2. Split the 30% temp evenly in half -> 15% val and 15% test
+    sgkf_inner = StratifiedGroupKFold(n_splits=2, shuffle=True, random_state=seed)
+    val_idx, test_idx = next(
+        sgkf_inner.split(temp_df, y=temp_df["label_id"], groups=temp_df["cluster_id"])
+    )
+
+    val_df = temp_df.iloc[val_idx].reset_index(drop=True)
+    test_df = temp_df.iloc[test_idx].reset_index(drop=True)
+
+    # 3. Leakage sanity check: verify zero shared cluster_ids across splits
+    train_clusters = set(train_df["cluster_id"])
+    val_clusters = set(val_df["cluster_id"])
+    test_clusters = set(test_df["cluster_id"])
+    assert train_clusters.isdisjoint(val_clusters), "Leakage between train and val!"
+    assert train_clusters.isdisjoint(test_clusters), "Leakage between train and test!"
+    assert val_clusters.isdisjoint(test_clusters), "Leakage between val and test!"
+
+    # 4. Save manifests
+    train_df.to_csv(os.path.join(out_dir, "train.csv"), index=False)
+    val_df.to_csv(os.path.join(out_dir, "val.csv"), index=False)
+    test_df.to_csv(os.path.join(out_dir, "test.csv"), index=False)
+
+    total = len(df)
+    print(
+        f"Splits saved to {out_dir} (zero cluster leakage verified):\n"
+        f"  Train: {len(train_df)} ({len(train_df)/total:.1%})\n"
+        f"  Val:   {len(val_df)} ({len(val_df)/total:.1%})\n"
+        f"  Test:  {len(test_df)} ({len(test_df)/total:.1%})"
+    )
+    return train_df, val_df, test_df
+
+
+def get_transforms(model_type: str = "resnet18", is_train: bool = True):
+    """
+    Return 224x224 transforms with identical training augmentations
+    and model-specific ImageNet normalization:
+      - ResNet-18: mean=(0.485, 0.456, 0.406), std=(0.229, 0.224, 0.225)
+      - ViT-Tiny (timm default): mean=(0.5, 0.5, 0.5), std=(0.5, 0.5, 0.5)
+    """
+    model_type = model_type.lower()
+    if "vit" in model_type:
+        mean, std = (0.5, 0.5, 0.5), (0.5, 0.5, 0.5)
+    else:
+        mean, std = (0.485, 0.456, 0.406), (0.229, 0.224, 0.225)
+
+    if is_train:
+        return transforms.Compose(
+            [
+                transforms.Resize((224, 224)),
+                transforms.RandomRotation(degrees=15),
+                transforms.ColorJitter(
+                    brightness=0.2, contrast=0.2, saturation=0.2, hue=0.05
+                ),
+                transforms.ToTensor(),
+                transforms.Normalize(mean=mean, std=std),
+            ]
+        )
+    return transforms.Compose(
+        [
+            transforms.Resize((224, 224)),
+            transforms.ToTensor(),
+            transforms.Normalize(mean=mean, std=std),
+        ]
+    )
+
+
+class PlantDiseaseDataset(Dataset):
+    """PyTorch Dataset backed by a split CSV manifest and a root image directory."""
+
+    def __init__(self, csv_path: str, base_dir: str, transform=None):
+        self.df = pd.read_csv(csv_path)
+        self.base_dir = base_dir
+        self.transform = transform
+
+    def __len__(self) -> int:
+        return len(self.df)
+
+    def __getitem__(self, idx: int):
+        row = self.df.iloc[idx]
+        if "rel_path" in self.df.columns and self.base_dir:
+            img_path = os.path.join(self.base_dir, row["rel_path"])
+        else:
+            img_path = row["filepath"]
+
+        with Image.open(img_path) as img:
+            image = img.convert("RGB")
+
+        if self.transform is not None:
+            image = self.transform(image)
+
+        label = int(row["label_id"])
+        return image, label
+
+
+def build_dataloaders(
+    split_dir: str,
+    base_dir: str,
+    model_type: str = "resnet18",
+    batch_size: int = 64,
+    num_workers: int = 2,
+    seed: int = 42,
+):
+    """Create reproducible train, val, and test DataLoaders for either architecture."""
+    g = torch.Generator()
+    g.manual_seed(seed)
+
+    train_ds = PlantDiseaseDataset(
+        os.path.join(split_dir, "train.csv"),
+        base_dir=base_dir,
+        transform=get_transforms(model_type=model_type, is_train=True),
+    )
+    val_ds = PlantDiseaseDataset(
+        os.path.join(split_dir, "val.csv"),
+        base_dir=base_dir,
+        transform=get_transforms(model_type=model_type, is_train=False),
+    )
+    test_ds = PlantDiseaseDataset(
+        os.path.join(split_dir, "test.csv"),
+        base_dir=base_dir,
+        transform=get_transforms(model_type=model_type, is_train=False),
+    )
+
+    train_loader = DataLoader(
+        train_ds,
+        batch_size=batch_size,
+        shuffle=True,
+        num_workers=num_workers,
+        pin_memory=True,
+        generator=g,
+    )
+    val_loader = DataLoader(
+        val_ds,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=num_workers,
+        pin_memory=True,
+    )
+    test_loader = DataLoader(
+        test_ds,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=num_workers,
+        pin_memory=True,
+    )
+    return train_loader, val_loader, test_loader
 
