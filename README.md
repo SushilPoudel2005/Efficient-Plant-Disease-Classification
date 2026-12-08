@@ -1,7 +1,6 @@
-
 # Efficient Plant Disease Classification: ResNet-18 vs. LoRA Fine-Tuned Vision Transformer
 
-**Course:** CS 5715 / CS 4715 — Deep Learning (University of Idaho)  
+**Course:** CS 5715 / CS 4715 — Deep Learning (University of Idaho)
 **Team Members:**
 * **Pramil Shrestha** (`shre9940@vandals.uidaho.edu`) — Section CS 5715-01
 * **Sushil Poudel** (`poud7992@vandals.uidaho.edu`) — Section CS 4715-01
@@ -42,37 +41,31 @@ We evaluate both models under a controlled dataset split, preprocessing pipeline
 
 ---
 
-## Evaluation & Statistical Uncertainty
+## Evaluation Metrics
 
-* **Primary Metrics:** Held-out Top-1 Accuracy and **Macro F1** (primary checkpoint selection metric to account for class imbalance), plus per-class F1 scores and confusion matrices.
-* **Efficiency Metrics:** Trainable parameter count and percentage, checkpoint/adapter footprint (MB), wall-clock training time, peak GPU VRAM (MB), and single-image (`batch_size=1`) GPU inference latency with standardized warm-up.
-* **Uncertainty Estimation:**
-  * **Between-seed variance:** Mean ± SD across 3 independent random seeds (controlling weight initialization, data shuffling, and augmentation randomness).
-  * **Test-set sampling uncertainty:** Paired bootstrap resampling (`1,000` resamples using identical test indices across both models) to report 95% confidence intervals for individual model scores and paired differences ($\Delta\text{Accuracy}$ and $\Delta\text{Macro F1}$).
+* **Prediction Quality:** `Macro-F1` (primary), `Top-1 Accuracy`, per-class recall, and confusion matrix error analysis.
+* **Statistical Rigor:** Paired bootstrap resampling (**1,000 resamples**) on the held-out test set for 95% confidence intervals on `ΔMacro-F1` and `ΔAccuracy`.
+* **Efficiency:** Trainable vs. total parameter count, peak GPU memory (`VRAM`), wall-clock training time, and single-image inference latency (`batch size = 1`, CPU/GPU).
 
 ---
 
 ## Repository Structure
 
-```text
+```
 plant-disease-vit-vs-resnet/
-├── data/
-│   ├── raw/                  # Raw downloaded dataset (ignored in git)
-│   └── splits/               # Static train.csv, val.csv, test.csv manifests
-├── src/
-│   ├── data/
-│   │   ├── deduplicate.py    # Exact & perceptual hash duplicate clustering
-│   │   ├── make_splits.py    # Stratified group 70/15/15 split generator
-│   │   └── dataset.py        # Shared PyTorch Dataset & model-specific transforms
-│   ├── models/
-│   │   ├── resnet18.py       # Full fine-tuning ResNet-18 builder
-│   │   └── vit_lora.py       # ViT-Tiny + PEFT LoRA wrapper & param counter
-│   ├── train_resnet.py       # ResNet-18 training loop with Drive checkpointing
-│   ├── train_vit_lora.py     # ViT-Tiny + LoRA training loop with Drive checkpointing
-│   └── evaluate.py           # Test metrics, paired bootstrap CIs, confusion matrix & latency
-├── configs/                  # YAML/JSON hyperparameter & seed configs
+├── app/                          # Demo UI files
+│   ├── main.py
+│   └── home_page.jpeg
+├── notebooks/                    # Colab notebooks
+│   ├── Train_plant_disease.ipynb
+│   └── Test_plant_disease.ipynb
+├── src/                          # Shared data, model & bootstrap evaluation code
+│   ├── dataset.py                # Deduplication, 70/15/15 splits & transforms
+│   ├── models.py                 # ResNet-18 & ViT-Tiny + LoRA definitions
+│   └── evaluate.py               # Paired bootstrap CIs, confusion matrix & latency
 ├── results/
-│   ├── logs/                 # Per-epoch training metrics, VRAM, and environment logs
-│   └── figures/              # Confusion matrices, F1 comparisons, efficiency plots
+│   └── training_hist.json        # Training logs and histories
+├── .gitignore
 ├── requirements.txt
 └── README.md
+```
